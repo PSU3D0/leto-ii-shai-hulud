@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;
@@ -590,13 +591,13 @@ fn main() -> Result<()> {
     let findings_all = Arc::new(Mutex::new(Vec::<Finding>::new()));
 
     repos.par_iter().for_each(|repo_root| {
-        let repo_findings = scan_repo(repo_root, &args, &compromised);
+        let repo_progress = bar_overall.as_ref().map(|pb| pb.clone());
+        let repo_findings = scan_repo(repo_root, &args, &compromised, repo_progress.clone());
         if let Ok(mut lock) = findings_all.lock() {
             lock.extend(repo_findings);
         }
         if let Some(pb) = &bar_overall {
             pb.inc(1);
-            pb.set_message(repo_root.display().to_string());
         }
     });
 
@@ -860,8 +861,9 @@ fn scan_repo(
     repo_root: &Path,
     args: &Args,
     compromised: &Arc<HashMap<String, HashSet<String>>>,
+    progress: Option<ProgressBar>,
 ) -> Vec<Finding> {
-    let findings: Arc<Mutex<Vec<Finding>>> = Arc::new(Mutex::new(Vec::new()));
+    let findings_arc: Arc<Mutex<Vec<Finding>>> = Arc::new(Mutex::new(Vec::new()));
     let compromised = compromised.clone();
 
     let suspicious_re =
@@ -873,6 +875,13 @@ fn scan_repo(
     let net_exfil_re = Arc::new(Regex::new(
         r#"(?i)(curl\s+https?://|wget\s+https?://|invoke-webrequest\s+https?://|invoke-restmethod\s+https?://|bitsadmin\b|certutil\s+-urlcache|fetch\(['"]https?://)"#
     ).unwrap());
+
+    let repo_label = Arc::new(repo_root.display().to_string());
+    if let Some(pb) = &progress {
+        pb.set_message(format!("Scanning {}", repo_label.as_ref()));
+    }
+
+    let counter = Arc::new(AtomicUsize::new(0));
 
     let no_package_json = args.no_package_json;
     let paranoid = args.paranoid;
@@ -887,15 +896,23 @@ fn scan_repo(
         .git_exclude(false)
         .git_global(false);
 
-    builder.build_parallel().run(|| {
+    let counter_for_walk = counter.clone();
+    let progress_for_walk = progress.clone();
+    let repo_label_for_walk = repo_label.clone();
+    let findings_for_walk = findings_arc.clone();
+
+    builder.build_parallel().run(move || {
         let compromised = compromised.clone();
-        let findings = findings.clone();
+        let findings = findings_for_walk.clone();
         let excludes = excludes.clone();
         let repo_root = repo_root.to_path_buf();
         let suspicious_re = suspicious_re.clone();
         let trufflehog_re = trufflehog_re.clone();
         let credential_re = credential_re.clone();
         let net_exfil_re = net_exfil_re.clone();
+        let counter = counter_for_walk.clone();
+        let progress = progress_for_walk.clone();
+        let repo_label = repo_label_for_walk.clone();
 
         Box::new(move |entry_res| {
             let entry = match entry_res {
@@ -912,6 +929,13 @@ fn scan_repo(
 
             let name = entry.file_name().to_string_lossy();
             let mut skip_general = false;
+
+            let processed = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(pb) = progress.as_ref() {
+                if processed % 250 == 0 {
+                    pb.set_message(format!("{} files in {}", processed, repo_label.as_ref()));
+                }
+            }
 
             if name.ends_with(".js") || name.ends_with(".ts") || name.ends_with(".json") {
                 if fs::metadata(path)
@@ -1089,9 +1113,14 @@ fn scan_repo(
         })
     });
 
-    check_git_branches(repo_root, &findings);
+    check_git_branches(repo_root, &findings_arc);
 
-    match Arc::try_unwrap(findings) {
+    if let Some(pb) = &progress {
+        let total = counter.load(Ordering::Relaxed);
+        pb.set_message(format!("✓ {} ({} files)", repo_label.as_ref(), total));
+    }
+
+    match Arc::try_unwrap(findings_arc) {
         Ok(m) => m.into_inner().unwrap_or_default(),
         Err(arc) => arc.lock().map(|g| g.clone()).unwrap_or_default(),
     }
